@@ -1,0 +1,581 @@
+//@version=6
+// ════════════════════════════════════════════════════════════════════
+// 4H Manipulation Candle PRO - Bence
+// Fully parameterised version of the 4H manipulation-candle (outside-bar)
+// strategy. Defaults = the rules of the IBKR scan skill (Dec 2026) plus
+// the FVG rule: if an FVG sits inside the signal candle, enter at the FVG,
+// stop stays at the candle extreme.
+// Use on a 4H chart. Commission / slippage: set them in the Properties tab.
+// Not reproducible in Pine: Forex Factory news filter, cross-pair exposure cap.
+// ════════════════════════════════════════════════════════════════════
+strategy("4H Manipulation Candle PRO - Bence", shorttitle = "4H Manip PRO", overlay = true,
+     initial_capital = 10000, currency = currency.USD, pyramiding = 0,
+     default_qty_type = strategy.fixed, default_qty_value = 1,
+     commission_type = strategy.commission.percent, commission_value = 0.0, slippage = 0,
+     margin_long = 1, margin_short = 1, max_bars_back = 500,
+     max_labels_count = 500, max_lines_count = 500, max_boxes_count = 500)
+
+// ── 1) Backtest window ─────────────────────────────────────────────
+gBT       = "1) Backtest window"
+useDates  = input.bool(false, "Limit backtest to date range", group = gBT)
+startDate = input.time(timestamp("01 Jan 2023 00:00 +0000"), "Start", group = gBT)
+endDate   = input.time(timestamp("31 Dec 2030 00:00 +0000"), "End", group = gBT)
+tz        = input.string("Europe/Budapest", "Time zone", group = gBT)
+
+// ── 2) Direction ───────────────────────────────────────────────────
+gDir       = "2) Direction"
+tradeLong  = input.bool(true, "Take longs", group = gDir)
+tradeShort = input.bool(true, "Take shorts", group = gDir)
+
+// ── 3) Manipulation candle ─────────────────────────────────────────
+gSig         = "3) Manipulation candle"
+atrLen       = input.int(14, "ATR length", minval = 1, group = gSig)
+closeBeyond  = input.bool(true, "Must close beyond previous high / low", group = gSig)
+minBeyondAtr = input.float(0.0, "Min close distance beyond prev high/low (ATR)", minval = 0, step = 0.05, group = gSig)
+needColor    = input.bool(true, "Candle colour must match direction", group = gSig)
+minSweepAtr  = input.float(0.0, "Min sweep beyond prev high AND low (ATR)", minval = 0, step = 0.05, group = gSig, tooltip = "How far the candle must poke past BOTH previous extremes.")
+minRangeAtr  = input.float(0.0, "Min candle range (ATR)", minval = 0, step = 0.1, group = gSig)
+maxRangeAtr  = input.float(10.0, "Max candle range (ATR)", minval = 0.1, step = 0.1, group = gSig)
+minBodyPct   = input.float(0.0, "Min body share of range", minval = 0, maxval = 1, step = 0.05, group = gSig)
+maxBodyPct   = input.float(1.0, "Max body share of range", minval = 0, maxval = 1, step = 0.05, group = gSig)
+
+// ── 4) Trend filters ───────────────────────────────────────────────
+gTr        = "4) Trend filters"
+use4H      = input.bool(true, "Chart-TF candle-count trend", group = gTr)
+trendN     = input.int(8, "Chart-TF candles (N)", minval = 2, group = gTr)
+trendPct   = input.float(0.60, "Chart-TF min share in direction", minval = 0.5, maxval = 1, step = 0.05, group = gTr)
+inclSig    = input.bool(true, "Include signal candle in count", group = gTr)
+useHtf     = input.bool(true, "Higher-TF candle-count trend", group = gTr)
+htf        = input.timeframe("D", "Higher timeframe", group = gTr)
+trendNd    = input.int(8, "HTF candles (N, closed only)", minval = 2, group = gTr)
+trendPctD  = input.float(0.60, "HTF min share in direction", minval = 0.5, maxval = 1, step = 0.05, group = gTr)
+useEma     = input.bool(false, "Chart-TF EMA filter (close vs EMA)", group = gTr)
+emaLen     = input.int(50, "Chart-TF EMA length", minval = 1, group = gTr)
+useEmaSlp  = input.bool(false, "Chart-TF EMA must slope in direction", group = gTr)
+useHtfEma  = input.bool(false, "HTF EMA filter (last closed HTF close vs EMA)", group = gTr)
+htfEmaLen  = input.int(20, "HTF EMA length", minval = 1, group = gTr)
+
+// ── 5) No chasing ──────────────────────────────────────────────────
+gCh        = "5) No chasing"
+useChase   = input.bool(true, "Use no-chasing filter", group = gCh)
+runCandles = input.int(6, "Run measured over (candles)", minval = 1, group = gCh)
+maxRunAtr  = input.float(2.0, "Max run in trade direction (ATR)", step = 0.1, group = gCh)
+
+// ── 6) Sessions & days ─────────────────────────────────────────────
+gSe        = "6) Sessions & days"
+skipWin    = input.bool(true, "Skip signals whose candle CLOSES in window", group = gSe)
+skipFrom   = input.int(1, "Window from hour", minval = 0, maxval = 23, group = gSe)
+skipTo     = input.int(5, "Window to hour (inclusive)", minval = 0, maxval = 23, group = gSe, tooltip = "Default 01:00-05:59 Budapest = Asian session.")
+dMon       = input.bool(true, "Mon", inline = "days", group = gSe)
+dTue       = input.bool(true, "Tue", inline = "days", group = gSe)
+dWed       = input.bool(true, "Wed", inline = "days", group = gSe)
+dThu       = input.bool(true, "Thu", inline = "days", group = gSe)
+dFri       = input.bool(true, "Fri", inline = "days", group = gSe)
+dSun       = input.bool(true, "Sun", inline = "days", group = gSe)
+noFriAfter = input.bool(false, "No new signals on Friday from hour", inline = "fri", group = gSe)
+friHour    = input.int(16, "hour", minval = 0, maxval = 23, inline = "fri", group = gSe)
+
+// ── 7) Entry ───────────────────────────────────────────────────────
+gEn        = "7) Entry"
+entryMode  = input.string("FVG, else fib limit", "Entry mode", options = ["Fib limit", "Market at close", "FVG, else fib limit", "FVG only"], group = gEn)
+entryFib   = input.float(0.50, "Fib retrace level (0.5 = candle midpoint)", minval = 0, maxval = 1, step = 0.01, group = gEn, tooltip = "Measured from the candle extreme in the trade direction: long = high - fib x range.")
+expiryH    = input.int(12, "Limit order valid for (hours)", minval = 1, group = gEn)
+cancelTgt  = input.bool(true, "Cancel limit if target is hit before fill", group = gEn)
+replaceNew = input.bool(true, "New valid signal replaces an unfilled limit", group = gEn)
+cooldown   = input.int(0, "Cooldown after a trade closes (bars)", minval = 0, group = gEn)
+
+// ── 8) FVG inside signal candle ────────────────────────────────────
+gFv       = "8) FVG inside signal candle (lower TF)"
+fvgTf     = input.timeframe("15", "FVG timeframe (must be lower than chart)", group = gFv)
+fvgMinAtr = input.float(0.05, "Min FVG size (chart ATR)", minval = 0, step = 0.01, group = gFv)
+fvgPick   = input.string("Closest to fib level", "If several FVGs, use", options = ["Closest to fib level", "Latest", "Earliest", "Largest", "Deepest (nearest stop)"], group = gFv)
+fvgEdge   = input.string("Near edge (first touch)", "Entry point inside FVG", options = ["Near edge (first touch)", "Middle", "Far edge"], group = gFv)
+fvgAtFib  = input.bool(false, "FVG entry must be at / beyond fib level", group = gFv, tooltip = "Long: FVG entry <= fib level (discount). Short: >= fib level (premium).")
+showFvg   = input.bool(true, "Draw chosen FVG", group = gFv)
+
+// ── 9) Stop loss ───────────────────────────────────────────────────
+gSt        = "9) Stop loss"
+stopMode   = input.string("Candle extreme", "Stop placement", options = ["Candle extreme", "FVG far edge (FVG entries)", "ATR from entry"], group = gSt)
+stopAtrM   = input.float(1.0, "ATR-from-entry multiple", minval = 0.1, step = 0.1, group = gSt)
+stopBufAtr = input.float(0.0, "Extra buffer (ATR)", minval = 0, step = 0.05, group = gSt)
+stopBufPip = input.float(0.0, "Extra buffer (pips, or $ for non-FX)", minval = 0, step = 0.5, group = gSt)
+minStopAtr = input.float(0.5, "Min stop (ATR)", minval = 0, step = 0.1, group = gSt)
+minStopAct = input.string("Skip trade", "If stop is below minimum", options = ["Skip trade", "Widen to min", "Ignore"], group = gSt)
+useMaxStop = input.bool(false, "Use max stop", inline = "mx", group = gSt)
+maxStopAtr = input.float(5.0, "(ATR)", minval = 0.1, step = 0.1, inline = "mx", group = gSt)
+
+// ── 10) Take profit ────────────────────────────────────────────────
+gTp        = "10) Take profit"
+tpMode     = input.string("R multiple", "Target mode", options = ["R multiple", "ATR multiple"], group = gTp)
+rr         = input.float(3.0, "Reward : risk", minval = 0.1, step = 0.1, group = gTp)
+tpAtr      = input.float(3.0, "ATR multiple", minval = 0.1, step = 0.1, group = gTp)
+usePartial = input.bool(false, "Partial take profit (TP1)", group = gTp)
+partialR   = input.float(1.5, "TP1 at (R)", minval = 0.1, step = 0.1, group = gTp)
+partialPct = input.float(50, "TP1 closes (% of position)", minval = 1, maxval = 99, step = 5, group = gTp)
+obstLook   = input.int(20, "Obstacle lookback (candles)", minval = 1, maxval = 400, group = gTp)
+skipObst   = input.bool(false, "Skip if a prior high/low blocks the path", inline = "ob", group = gTp)
+obstMinR   = input.float(2.0, "closer than (R)", minval = 0.1, step = 0.1, inline = "ob", group = gTp)
+
+// ── 11) Trade management ───────────────────────────────────────────
+gMg        = "11) Trade management"
+useBE      = input.bool(false, "Move stop to breakeven", inline = "be", group = gMg)
+beR        = input.float(1.5, "at (R)", minval = 0.1, step = 0.1, inline = "be", group = gMg)
+beOffR     = input.float(0.0, "Breakeven offset (R, + = locks profit)", step = 0.05, group = gMg)
+beAfterTp1 = input.bool(true, "Move stop to breakeven after TP1 fills", group = gMg)
+useTrail   = input.bool(false, "ATR trailing stop", inline = "tr", group = gMg)
+trailStart = input.float(2.0, "start at (R)", minval = 0, step = 0.1, inline = "tr", group = gMg)
+trailAtr   = input.float(1.5, "Trail distance (ATR)", minval = 0.1, step = 0.1, group = gMg)
+useTimeEx  = input.bool(false, "Time exit", inline = "te", group = gMg)
+maxBars    = input.int(30, "after (bars)", minval = 1, inline = "te", group = gMg)
+closeFri   = input.bool(false, "Flatten & cancel on Friday", inline = "cf", group = gMg)
+closeFriH  = input.int(21, "from hour", minval = 0, maxval = 23, inline = "cf", group = gMg)
+
+// ── 12) Grade & position size ──────────────────────────────────────
+gGr        = "12) Grade & position size"
+gradeMaLen = input.int(50, "Grade: average length", minval = 1, group = gGr)
+gradeExt   = input.float(3.0, "Grade A: max distance from average (ATR)", step = 0.1, group = gGr)
+gradeBody  = input.float(0.60, "Grade A: max body share of range", minval = 0, maxval = 1, step = 0.05, group = gGr)
+gradeFilt  = input.string("A and B", "Trade grades", options = ["A and B", "A only"], group = gGr)
+sizeMode   = input.string("Risk % by grade", "Sizing", options = ["Risk % by grade", "Fixed risk $", "Fixed lots"], group = gGr)
+useEquity  = input.bool(false, "Risk % of current equity (compounding)", group = gGr)
+acct       = input.float(10000, "Account size (USD) if not compounding", minval = 1, group = gGr)
+riskA      = input.float(0.50, "Risk % - A setups", minval = 0, step = 0.05, group = gGr)
+riskB      = input.float(0.25, "Risk % - B setups", minval = 0, step = 0.05, group = gGr)
+fixRiskUsd = input.float(50, "Fixed risk ($)", minval = 0, group = gGr)
+fixLots    = input.float(0.10, "Fixed lots", minval = 0, step = 0.01, group = gGr)
+lotStep    = input.float(0.01, "Lot step", minval = 0.0001, step = 0.01, group = gGr)
+minLots    = input.float(0.01, "Min lots (skip below)", minval = 0, step = 0.01, group = gGr)
+maxLots    = input.float(50, "Max lots", minval = 0.01, group = gGr)
+fxLot      = input.float(100000, "FX units per 1.00 lot", group = gGr)
+otherLot   = input.float(100, "Non-FX units per 1.00 lot (gold oz)", group = gGr)
+
+// ── 13) Account risk controls ──────────────────────────────────────
+gRk        = "13) Account risk controls"
+pauseMode  = input.string("Show only (label PAPER)", "After N losses in a row", options = ["Show only (label PAPER)", "Skip trades for X hours", "Off"], group = gRk)
+pauseN     = input.int(3, "N losses in a row", minval = 1, group = gRk)
+pauseHours = input.int(48, "X hours paused", minval = 1, group = gRk)
+maxPerDay  = input.int(0, "Max orders per day (0 = off)", minval = 0, group = gRk)
+useDayLoss = input.bool(false, "Daily loss stop", inline = "dl", group = gRk)
+dayLossPct = input.float(3.0, "(% of day-start equity)", minval = 0.1, step = 0.1, inline = "dl", group = gRk)
+useMaxDD   = input.bool(false, "Max drawdown stop - halts strategy", inline = "dd", group = gRk)
+maxDDPct   = input.float(8.0, "(% of equity)", minval = 0.1, step = 0.5, inline = "dd", group = gRk)
+
+// ── 14) Display ────────────────────────────────────────────────────
+gVi        = "14) Display"
+showLabels = input.bool(true, "Trade labels", group = gVi)
+showLines  = input.bool(true, "Entry / SL / TP lines", group = gVi)
+lineLen    = input.int(6, "Line length (bars)", minval = 1, group = gVi)
+lblSizeStr = input.string("small", "Label size", options = ["tiny", "small", "normal"], group = gVi)
+showFilt   = input.bool(true, "Mark filtered outside bars (x)", group = gVi)
+showTrend  = input.bool(false, "Trend background", group = gVi)
+showEma    = input.bool(false, "Plot chart-TF EMA", group = gVi)
+showDebug  = input.bool(true, "Filter funnel table", group = gVi)
+showInfo   = input.bool(true, "Info panel", group = gVi)
+
+strategy.risk.max_drawdown(useMaxDD ? maxDDPct : 100.0, strategy.percent_of_equity)
+
+// ════════════════════════════════════════════════════════════════════
+// Core values
+// ════════════════════════════════════════════════════════════════════
+atr     = ta.atr(atrLen)
+rng     = high - low
+bodyPct = rng > 0 ? math.abs(close - open) / rng : 0.0
+pip     = syminfo.type == "forex" ? (syminfo.currency == "JPY" ? 0.01 : 0.0001) : 1.0
+lblSize = lblSizeStr == "tiny" ? size.tiny : lblSizeStr == "normal" ? size.normal : size.small
+
+// Trend: candle counts
+upNow  = math.sum(close > open ? 1.0 : 0.0, trendN) / trendN
+dnNow  = math.sum(close < open ? 1.0 : 0.0, trendN) / trendN
+upFrac = inclSig ? upNow : upNow[1]
+dnFrac = inclSig ? dnNow : dnNow[1]
+
+f_htf() =>
+    u = math.sum(close > open ? 1.0 : 0.0, trendNd) / trendNd
+    d = math.sum(close < open ? 1.0 : 0.0, trendNd) / trendNd
+    e = ta.ema(close, htfEmaLen)
+    [u[1], d[1], close[1], e[1]]
+[upD, dnD, cD, eD] = request.security(syminfo.tickerid, htf, f_htf(), lookahead = barmerge.lookahead_on)
+
+emaV = ta.ema(close, emaLen)
+
+t4L   = not use4H or upFrac >= trendPct
+t4S   = not use4H or dnFrac >= trendPct
+tHL   = not useHtf or nz(upD) >= trendPctD
+tHS   = not useHtf or nz(dnD) >= trendPctD
+emaL  = not useEma or (close > emaV and (not useEmaSlp or emaV > emaV[1]))
+emaS  = not useEma or (close < emaV and (not useEmaSlp or emaV < emaV[1]))
+hEmaL = not useHtfEma or (not na(eD) and cD > eD)
+hEmaS = not useHtfEma or (not na(eD) and cD < eD)
+
+run = atr > 0 ? (close - close[runCandles]) / atr : 0.0
+chL = not useChase or run < maxRunAtr
+chS = not useChase or -run < maxRunAtr
+
+// Time filters
+hC      = hour(time_close, tz)
+dow     = dayofweek(time_close, tz)
+inSkip  = skipWin and (skipFrom <= skipTo ? (hC >= skipFrom and hC <= skipTo) : (hC >= skipFrom or hC <= skipTo))
+dayOk   = (dow == dayofweek.monday and dMon) or (dow == dayofweek.tuesday and dTue) or (dow == dayofweek.wednesday and dWed) or
+          (dow == dayofweek.thursday and dThu) or (dow == dayofweek.friday and dFri) or (dow == dayofweek.sunday and dSun)
+friBlk  = noFriAfter and dow == dayofweek.friday and hC >= friHour
+inDates = not useDates or (time >= startDate and time <= endDate)
+timeOk  = not inSkip and dayOk and not friBlk and inDates
+friClose = closeFri and dow == dayofweek.friday and hC >= closeFriH
+
+// ════════════════════════════════════════════════════════════════════
+// Signal
+// ════════════════════════════════════════════════════════════════════
+outside = high > high[1] and low < low[1]
+sweepOk = (high - high[1]) >= minSweepAtr * atr and (low[1] - low) >= minSweepAtr * atr
+rangeOk = rng >= minRangeAtr * atr and rng <= maxRangeAtr * atr
+bodyOk  = bodyPct >= minBodyPct and bodyPct <= maxBodyPct
+baseOk  = outside and sweepOk and rangeOk and bodyOk
+
+bullC = baseOk and (not needColor or close > open) and (not closeBeyond or close > high[1] + minBeyondAtr * atr)
+bearC = baseOk and (not needColor or close < open) and (not closeBeyond or close < low[1] - minBeyondAtr * atr)
+bull  = bullC and (not bearC or close >= hl2)
+bear  = bearC and not bull
+
+dirL = bull and tradeLong
+dirS = bear and tradeShort
+cL1 = dirL and t4L
+cS1 = dirS and t4S
+cL2 = cL1 and tHL
+cS2 = cS1 and tHS
+cL3 = cL2 and emaL and hEmaL
+cS3 = cS2 and emaS and hEmaS
+cL4 = cL3 and chL
+cS4 = cS3 and chS
+longSig  = cL4 and timeOk
+shortSig = cS4 and timeOk
+anySig   = longSig or shortSig
+isLong   = longSig
+dir      = isLong ? 1 : -1
+
+// ════════════════════════════════════════════════════════════════════
+// Entry level (fib / FVG / market)
+// ════════════════════════════════════════════════════════════════════
+fibLvl = isLong ? high - entryFib * rng : low + entryFib * rng
+
+[ltfH, ltfL] = request.security_lower_tf(syminfo.tickerid, fvgTf, [high, low])
+useFvgMode = entryMode == "FVG, else fib limit" or entryMode == "FVG only"
+
+float fvgTop = na
+float fvgBot = na
+if useFvgMode and anySig
+    n = array.size(ltfH)
+    float bestScore = na
+    if n >= 3
+        for i = 2 to n - 1
+            float zt = na
+            float zb = na
+            if isLong and array.get(ltfL, i) > array.get(ltfH, i - 2)
+                zt := array.get(ltfL, i)
+                zb := array.get(ltfH, i - 2)
+            if not isLong and array.get(ltfH, i) < array.get(ltfL, i - 2)
+                zt := array.get(ltfL, i - 2)
+                zb := array.get(ltfH, i)
+            if not na(zt) and (zt - zb) >= fvgMinAtr * atr
+                nearE  = isLong ? zt : zb
+                okSide = isLong ? nearE < close : nearE > close
+                okFib  = not fvgAtFib or (isLong ? nearE <= fibLvl : nearE >= fibLvl)
+                if okSide and okFib
+                    float score = switch fvgPick
+                        "Latest"                 => -1.0 * i
+                        "Earliest"               => 1.0 * i
+                        "Largest"                => -(zt - zb)
+                        "Deepest (nearest stop)" => isLong ? zb : -zt
+                        => math.abs((zt + zb) / 2 - fibLvl)
+                    if na(bestScore) or score < bestScore
+                        bestScore := score
+                        fvgTop := zt
+                        fvgBot := zb
+
+hasFvg     = not na(fvgTop)
+usedFvg    = useFvgMode and hasFvg
+fvgMissing = entryMode == "FVG only" and not hasFvg
+fvgEntry   = not hasFvg ? na : fvgEdge == "Middle" ? (fvgTop + fvgBot) / 2 : fvgEdge == "Far edge" ? (isLong ? fvgBot : fvgTop) : (isLong ? fvgTop : fvgBot)
+
+rawEntry = entryMode == "Market at close" ? close : usedFvg ? fvgEntry : fibLvl
+isMarket = entryMode == "Market at close" or (isLong ? close <= rawEntry : close >= rawEntry)
+entryPx  = isMarket ? close : rawEntry
+
+// ── Stop ───────────────────────────────────────────────────────────
+baseStop = stopMode == "ATR from entry" ? entryPx - dir * stopAtrM * atr :
+           (stopMode == "FVG far edge (FVG entries)" and usedFvg) ? (isLong ? fvgBot : fvgTop) :
+           (isLong ? low : high)
+stop0   = baseStop - dir * (stopBufAtr * atr + stopBufPip * pip)
+risk0   = math.abs(entryPx - stop0)
+minStop = minStopAtr * atr
+stopPx  = (minStopAct == "Widen to min" and risk0 < minStop) ? entryPx - dir * minStop : stop0
+riskPts = math.abs(entryPx - stopPx)
+stopSideOk = (entryPx - stopPx) * dir > 0
+stopMinOk  = minStopAct != "Skip trade" or risk0 >= minStop
+stopMaxOk  = not useMaxStop or riskPts <= maxStopAtr * atr
+
+// ── Target ─────────────────────────────────────────────────────────
+tgtDist  = tpMode == "R multiple" ? rr * riskPts : tpAtr * atr
+targetPx = entryPx + dir * tgtDist
+rrEff    = riskPts > 0 ? tgtDist / riskPts : 0.0
+tp1Px    = entryPx + dir * partialR * riskPts
+
+f_obst(bool lng, float e, float t) =>
+    float best = na
+    for i = 1 to obstLook
+        lvl = lng ? high[i] : low[i]
+        if lng and lvl > e and lvl < t
+            best := na(best) ? lvl : math.min(best, lvl)
+        if not lng and lvl < e and lvl > t
+            best := na(best) ? lvl : math.max(best, lvl)
+    best
+obst   = f_obst(isLong, entryPx, targetPx)
+obstOk = not skipObst or na(obst) or riskPts <= 0 or math.abs(obst - entryPx) >= obstMinR * riskPts
+
+// ── Grade ──────────────────────────────────────────────────────────
+mGrade  = ta.sma(close, gradeMaLen)
+ext     = atr > 0 ? (isLong ? (close - mGrade) / atr : (mGrade - close) / atr) : 0.0
+gradeA  = ext < gradeExt and bodyPct <= gradeBody
+gradeOk = gradeFilt == "A and B" or gradeA
+
+// ── Position size ──────────────────────────────────────────────────
+usdRate   = request.currency_rate(syminfo.currency, "USD", ignore_invalid_currency = true)
+lotSize   = syminfo.type == "forex" ? fxLot : otherLot
+baseCap   = useEquity ? strategy.equity : acct
+riskUsd   = sizeMode == "Fixed risk $" ? fixRiskUsd : baseCap * (gradeA ? riskA : riskB) / 100
+lossUnit  = riskPts * syminfo.pointvalue * nz(usdRate, 1)
+lotsRaw   = sizeMode == "Fixed lots" ? fixLots : lossUnit > 0 ? riskUsd / lossUnit / lotSize : 0.0
+lots      = math.min(maxLots, math.floor(lotsRaw / lotStep + 1e-9) * lotStep)
+qtyUnits  = lots * lotSize
+riskReal  = qtyUnits * lossUnit
+sizeOk    = lots >= minLots and lots > 0
+
+f_dist(d) =>
+    syminfo.type == "forex" ? str.tostring(d / pip, "0.0") + " pips" : "$" + str.tostring(d, "0.00")
+
+// ════════════════════════════════════════════════════════════════════
+// State & account controls
+// ════════════════════════════════════════════════════════════════════
+var int   state       = 0      // 0 flat, 1 limit pending, 2 in trade
+var int   pDir        = 0
+var float pEntry      = na
+var float pRisk       = na
+var float pTarget     = na
+var float pTp1        = na
+var float curStop     = na
+var int   pTime       = na
+var int   entryBar    = na
+var float initQty     = na
+var bool  tp1Done     = false
+var int   posFirstIdx = 0
+var int   lastExitBar = -100000
+var int   lossStreak  = 0
+var int   pauseUntil  = 0
+var float dayStartEq  = na
+var int   ordersToday = 0
+var int   nOrders     = 0
+
+inPos  = strategy.position_size != 0
+newDay = dayofmonth(time, tz) != dayofmonth(time[1], tz)
+if newDay or na(dayStartEq)
+    dayStartEq  := strategy.equity
+    ordersToday := 0
+
+// Pending -> filled
+if state == 1 and inPos
+    state    := 2
+    entryBar := bar_index
+
+// Position finished (also catches fill + exit on the same bar)
+if state >= 1 and not inPos and strategy.closedtrades > posFirstIdx
+    float pnl = 0.0
+    for k = posFirstIdx to strategy.closedtrades - 1
+        pnl += strategy.closedtrades.profit(k)
+    lossStreak  := pnl < 0 ? lossStreak + 1 : 0
+    state       := 0
+    lastExitBar := bar_index
+    if pauseMode == "Skip trades for X hours" and lossStreak >= pauseN
+        pauseUntil := time_close + pauseHours * 3600000
+        lossStreak := 0
+
+// Pending limit: expiry / target-first / Friday
+if state == 1 and not inPos
+    expired  = time_close >= pTime + expiryH * 3600000
+    tgtFirst = cancelTgt and (pDir == 1 ? high >= pTarget : low <= pTarget)
+    if expired or tgtFirst or friClose
+        strategy.cancel("Long")
+        strategy.cancel("Short")
+        strategy.cancel("TP")
+        strategy.cancel("TP1")
+        strategy.cancel("TP2")
+        state := 0
+
+// In-trade management
+if state == 2 and inPos
+    pid = pDir == 1 ? "Long" : "Short"
+    if usePartial and not tp1Done and math.abs(strategy.position_size) < initQty * 0.999
+        tp1Done := true
+    favR    = pRisk > 0 ? (pDir == 1 ? (high - pEntry) / pRisk : (pEntry - low) / pRisk) : 0.0
+    newStop = curStop
+    if (useBE and favR >= beR) or (beAfterTp1 and usePartial and tp1Done)
+        be = pEntry + pDir * beOffR * pRisk
+        newStop := pDir == 1 ? math.max(newStop, be) : math.min(newStop, be)
+    if useTrail and favR >= trailStart
+        tr = pDir == 1 ? high - trailAtr * atr : low + trailAtr * atr
+        newStop := pDir == 1 ? math.max(newStop, tr) : math.min(newStop, tr)
+    if newStop != curStop
+        curStop := newStop
+        if usePartial
+            if not tp1Done
+                strategy.exit("TP1", pid, qty_percent = partialPct, limit = pTp1, stop = curStop, comment_profit = "TP1", comment_loss = "SL")
+            strategy.exit("TP2", pid, limit = pTarget, stop = curStop, comment_profit = "TP", comment_loss = "SL/BE")
+        else
+            strategy.exit("TP", pid, limit = pTarget, stop = curStop, comment_profit = "TP", comment_loss = "SL/BE")
+    if useTimeEx and bar_index - entryBar >= maxBars
+        strategy.close_all(comment = "Time exit")
+    if friClose
+        strategy.close_all(comment = "Friday close")
+
+dayLossHit = useDayLoss and dayStartEq > 0 and (dayStartEq - strategy.equity) / dayStartEq * 100 >= dayLossPct
+perDayOk   = maxPerDay == 0 or ordersToday < maxPerDay
+pausedShow = pauseMode == "Show only (label PAPER)" and lossStreak >= pauseN
+pausedSkip = pauseMode == "Skip trades for X hours" and time < pauseUntil
+coolOk     = cooldown == 0 or bar_index - lastExitBar > cooldown
+
+validSetup = anySig and not fvgMissing and stopSideOk and stopMinOk and stopMaxOk and obstOk and gradeOk
+canTrade   = validSetup and sizeOk and not dayLossHit and perDayOk and not pausedSkip and coolOk and not friClose
+
+// A fresh valid signal replaces an unfilled limit
+if replaceNew and canTrade and state == 1 and not inPos
+    strategy.cancel("Long")
+    strategy.cancel("Short")
+    strategy.cancel("TP")
+    strategy.cancel("TP1")
+    strategy.cancel("TP2")
+    state := 0
+
+// ════════════════════════════════════════════════════════════════════
+// Place order
+// ════════════════════════════════════════════════════════════════════
+if canTrade and state == 0
+    id = isLong ? "Long" : "Short"
+    sd = isLong ? strategy.long : strategy.short
+    if isMarket
+        strategy.entry(id, sd, qty = qtyUnits, comment = (gradeA ? "A " : "B ") + id)
+    else
+        strategy.entry(id, sd, qty = qtyUnits, limit = entryPx, comment = (gradeA ? "A " : "B ") + id + (usedFvg ? " FVG" : " fib"))
+    if usePartial
+        strategy.exit("TP1", id, qty_percent = partialPct, limit = tp1Px, stop = stopPx, comment_profit = "TP1", comment_loss = "SL")
+        strategy.exit("TP2", id, limit = targetPx, stop = stopPx, comment_profit = "TP", comment_loss = "SL")
+    else
+        strategy.exit("TP", id, limit = targetPx, stop = stopPx, comment_profit = "TP", comment_loss = "SL")
+
+    state       := 1
+    pDir        := dir
+    pEntry      := entryPx
+    pRisk       := riskPts
+    pTarget     := targetPx
+    pTp1        := tp1Px
+    curStop     := stopPx
+    pTime       := time_close
+    initQty     := qtyUnits
+    tp1Done     := false
+    posFirstIdx := strategy.closedtrades
+    ordersToday += 1
+    nOrders     += 1
+
+    mode = pausedShow ? "PAPER (paused) - do not trade" : "LIVE"
+    if showLabels
+        bWhy  = gradeA ? "" : " - " + (ext >= gradeExt ? "stretched " : "") + (bodyPct > gradeBody ? "big body" : "")
+        enTxt = isMarket ? "Market " : usedFvg ? "FVG limit " : str.tostring(entryFib * 100, "0") + "% limit "
+        txt = (isLong ? "LONG " : "SHORT ") + (gradeA ? "A" : "B") + " (" + str.tostring(ext, "0.0") + " ATR, body " + str.tostring(bodyPct * 100, "0") + "%)" + bWhy +
+             "\n" + mode +
+             "\n" + enTxt + str.tostring(entryPx, format.mintick) +
+             "\nSL " + str.tostring(stopPx, format.mintick) + "  TP " + str.tostring(targetPx, format.mintick) +
+             (usePartial ? "  TP1 " + str.tostring(tp1Px, format.mintick) : "") +
+             "\nStop " + f_dist(riskPts) + " | Target " + f_dist(tgtDist) + " (" + str.tostring(rrEff, "0.0") + "R)" +
+             "\n" + str.tostring(lots, "0.00") + " lots | risk $" + str.tostring(riskReal, "0") + " / win ~$" + str.tostring(riskReal * rrEff, "0") +
+             "\nValid until " + str.format_time(time_close + expiryH * 3600000, "MM-dd HH:mm", tz) +
+             "\n" + (na(obst) ? "Clear path" : "Obstacle at " + str.tostring(obst, format.mintick))
+        label.new(bar_index, isLong ? low : high, txt, style = isLong ? label.style_label_up : label.style_label_down,
+             color = isLong ? color.new(color.teal, 10) : color.new(color.red, 10), textcolor = color.white, size = lblSize)
+    if showLines
+        line.new(bar_index, entryPx, bar_index + lineLen, entryPx, color = color.blue, width = 2)
+        line.new(bar_index, stopPx, bar_index + lineLen, stopPx, color = color.red, width = 2)
+        line.new(bar_index, targetPx, bar_index + lineLen, targetPx, color = color.green, width = 2)
+        if usePartial
+            line.new(bar_index, tp1Px, bar_index + lineLen, tp1Px, color = color.new(color.green, 50), width = 1, style = line.style_dashed)
+    if showFvg and usedFvg
+        box.new(bar_index, fvgTop, bar_index + lineLen, fvgBot, border_color = color.new(color.orange, 30), bgcolor = color.new(color.orange, 80))
+    alert("4H setup (" + mode + ", " + (gradeA ? "A" : "B") + "): " + (isLong ? "BUY " : "SELL ") +
+         (isMarket ? "MARKET " : "LIMIT ") + syminfo.ticker + " " + str.tostring(entryPx, format.mintick) +
+         ", SL " + str.tostring(stopPx, format.mintick) + ", TP " + str.tostring(targetPx, format.mintick) +
+         ", " + str.tostring(lots, "0.00") + " lots ($" + str.tostring(riskReal, "0") + " risk)" + (usedFvg ? " [FVG entry]" : ""),
+         alert.freq_once_per_bar_close)
+
+// ════════════════════════════════════════════════════════════════════
+// Visuals
+// ════════════════════════════════════════════════════════════════════
+plotshape(showFilt and outside and not validSetup, "Outside bar - filtered", shape.xcross, location.abovebar, color.new(color.gray, 30), size = size.tiny)
+plot(showEma ? emaV : na, "EMA", color.new(color.yellow, 20))
+bgcolor(showTrend ? (t4L and tHL and use4H ? color.new(color.green, 92) : t4S and tHS and use4H ? color.new(color.red, 92) : na) : na)
+
+// Filter funnel
+var int nOut = 0
+var int nCandle = 0
+var int nDir = 0
+var int nT4 = 0
+var int nTH = 0
+var int nEma = 0
+var int nChase = 0
+var int nTime = 0
+var int nValid = 0
+var int nCan = 0
+if outside
+    nOut += 1
+if bull or bear
+    nCandle += 1
+if dirL or dirS
+    nDir += 1
+if cL1 or cS1
+    nT4 += 1
+if cL2 or cS2
+    nTH += 1
+if cL3 or cS3
+    nEma += 1
+if cL4 or cS4
+    nChase += 1
+if anySig
+    nTime += 1
+if validSetup
+    nValid += 1
+if canTrade
+    nCan += 1
+
+var table dbg = table.new(position.bottom_right, 2, 13, bgcolor = color.new(color.black, 20))
+f_row(int r, string t, string v) =>
+    table.cell(dbg, 0, r, t, text_color = color.white, text_size = size.small)
+    table.cell(dbg, 1, r, v, text_color = color.white, text_size = size.small)
+if showDebug and barstate.islast
+    f_row(0, "Outside bars", str.tostring(nOut))
+    f_row(1, "+ candle rules", str.tostring(nCandle))
+    f_row(2, "+ direction allowed", str.tostring(nDir))
+    f_row(3, "+ chart-TF trend", str.tostring(nT4))
+    f_row(4, "+ HTF trend", str.tostring(nTH))
+    f_row(5, "+ EMA filters", str.tostring(nEma))
+    f_row(6, "+ no chasing", str.tostring(nChase))
+    f_row(7, "+ session/day/date", str.tostring(nTime))
+    f_row(8, "+ FVG/stop/obstacle/grade", str.tostring(nValid))
+    f_row(9, "+ size & account rules", str.tostring(nCan))
+    f_row(10, "Orders placed", str.tostring(nOrders))
+    f_row(11, "Trades (filled)", str.tostring(strategy.closedtrades + strategy.opentrades))
+    f_row(12, "HTF up/down now", str.tostring(upD, "0.00") + " / " + str.tostring(dnD, "0.00"))
+
+// Info panel
+var table info = table.new(position.top_right, 1, 5, bgcolor = color.new(color.black, 20))
+if showInfo and barstate.islast
+    modeTxt = pausedSkip ? "Mode: PAUSED until " + str.format_time(pauseUntil, "MM-dd HH:mm", tz) : pausedShow ? "Mode: PAPER - paused" : "Mode: LIVE"
+    table.cell(info, 0, 0, modeTxt, text_color = pausedShow or pausedSkip ? color.orange : color.lime)
+    table.cell(info, 0, 1, "Losses in a row: " + str.tostring(lossStreak), text_color = color.white)
+    table.cell(info, 0, 2, "Today P/L: $" + str.tostring(strategy.equity - dayStartEq, "0"), text_color = color.white)
+    table.cell(info, 0, 3, dayLossHit ? "Daily loss stop HIT" : "Daily loss stop OK", text_color = dayLossHit ? color.red : color.white)
+    table.cell(info, 0, 4, timeframe.period == "240" ? "4H chart OK" : "Switch to 4H chart!", text_color = timeframe.period == "240" ? color.white : color.red)
